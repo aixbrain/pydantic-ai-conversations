@@ -17,6 +17,7 @@ import logging
 from collections.abc import Awaitable, Mapping, Sequence
 from typing import Any, Protocol, TypeVar, runtime_checkable
 
+from pydantic_ai.messages import ModelResponse
 from pydantic_ai_app_factory import AgentError
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
@@ -180,8 +181,11 @@ class NewMessagesPreparer:
     `complete` snapshot with no message of the run is emptied, which skips the save and keeps the
     run's frontier save: the harness's at-failure save can hold the list from before pydantic-ai
     rebuilt it, where a prompt sent inside `message_history` is the client's unstamped original.
-    An unstamped `interrupted` snapshot passes through. `ConversationsFeature` wires this preparer
-    ahead of your own.
+    An unstamped `interrupted` snapshot passes through.
+
+    A trailing response interrupted before it held anything is left out: pydantic-ai records one
+    when a run is cancelled while its stream opens, and the turn must end in its open request for a
+    resume to send it again. `ConversationsFeature` wires this preparer ahead of your own.
     """
 
     def prepare_snapshot(self, snapshot: ContinuableSnapshot) -> ContinuableSnapshot:
@@ -190,6 +194,9 @@ class NewMessagesPreparer:
         if new_start is None:
             # No message of the run: the at-failure replay of an unstamped start-of-run input.
             return snapshot if snapshot.state == 'interrupted' else dataclasses.replace(snapshot, messages=[])
-        if new_start == 0:
+        last = messages[-1]
+        cut_short = isinstance(last, ModelResponse) and last.state == 'interrupted' and not last.parts
+        new_end = len(messages) - 1 if cut_short else len(messages)
+        if new_start == 0 and not cut_short:
             return snapshot
-        return dataclasses.replace(snapshot, messages=list(messages[new_start:]))
+        return dataclasses.replace(snapshot, messages=list(messages[new_start:new_end]))

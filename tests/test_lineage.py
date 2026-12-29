@@ -40,6 +40,26 @@ def test_unmerge_restores_the_tail_and_leaves_the_remainder_unstamped() -> None:
     assert rest.instructions == 'sys' and rest.metadata == {'source': 'web'}
 
 
+def test_unmerge_splits_a_request_stamped_with_the_run_and_keeps_its_stamp() -> None:
+    # pydantic-ai stamps the merged request with the new run's id before the capability sees it.
+    old = _req(UserPromptPart(content='old'), run_id='r1')
+    new_part = UserPromptPart(content='new')
+    messages: list[ModelMessage] = [ModelRequest(parts=[*old.parts, new_part], run_id='r2')]
+
+    assert unmerge_loaded_tail(messages, [old], run_id='r2') is True
+
+    assert messages[0] is old and messages[0].run_id == 'r1'
+    rest = messages[1]
+    assert isinstance(rest, ModelRequest) and rest.parts == [new_part] and rest.run_id == 'r2'
+
+
+def test_unmerge_leaves_a_request_of_another_run_alone() -> None:
+    old = _req(UserPromptPart(content='old'), run_id='r1')
+    messages: list[ModelMessage] = [ModelRequest(parts=[*old.parts, UserPromptPart(content='new')], run_id='r3')]
+
+    assert unmerge_loaded_tail(messages, [old], run_id='r2') is False and len(messages) == 1
+
+
 def test_unmerge_restores_two_open_requests() -> None:
     # A continuation of a failed turn that itself failed before answering leaves two.
     first = _req(UserPromptPart(content='a'), run_id='r1')

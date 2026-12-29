@@ -257,13 +257,15 @@ def test_tool_failure_fails_the_run_and_resolves_the_turn(stack: OutageStack) ->
     assert _phases(stack, cid) == ['failed', 'answered']
 
 
-def test_store_failure_at_the_first_save_is_retryable_and_stores_nothing(stack: OutageStack) -> None:
+def test_store_failure_at_the_first_save_is_retryable_and_keeps_the_prompt(stack: OutageStack) -> None:
     cid = 'first-save-fail-chat'
     stack.store.fail_next_save = True  # the run's first save is the harness's frontier save of the prompt
     response = stack.run('pump is leaking', cid)
     assert (response.status_code, response.json()['code']) == (503, 'conversations/unavailable')
     assert response.json()['retryable'] is True
-    assert stack.client.get(f'/conversations/{cid}').json()['turns'] == []
+    # The harness saves the prompt again when the run fails, so the failed turn shows it.
+    turns = stack.client.get(f'/conversations/{cid}').json()['turns']
+    assert [(turn['phase'], [m['kind'] for m in turn['messages']]) for turn in turns] == [('failed', ['request'])]
     assert _phases(stack, cid) == ['failed']
 
     # The same request, resent, becomes the conversation's first turn.

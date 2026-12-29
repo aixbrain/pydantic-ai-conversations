@@ -2,13 +2,14 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 import pytest
 from pydantic import BaseModel
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, ToolOutput
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -995,6 +996,86 @@ async def test_history_borne_prompt_is_stamped_and_kept_on_failure() -> None:
     assert stored.run_id == transcript[0].run_id
 
 
+async def test_metadata_other_capabilities_write_survives_every_request_of_a_run() -> None:
+    """pydantic-ai and other capabilities keep state of their own beside the UI message id, on a
+    tool round's request as well as on the prompt, and later requests read it back."""
+
+    class _RecordingCapability(AbstractCapability[AppDeps]):
+        async def before_model_request(
+            self, ctx: RunContext[AppDeps], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            request = ctx.messages[-1]
+            request.metadata = {'__pydantic_ai__': {'recorded': len(ctx.messages), 'ui_message_id': 'client-id'}}
+            return request_context
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='look_up', args={}, tool_call_id='t1')])
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        deps_type=AppDeps,
+        capabilities=[
+            _RecordingCapability(),
+            ConversationsCapability[AppDeps](
+                registry=InMemoryConversationRegistry(), step_store=InMemoryStepStore(), scope=SCOPE
+            ),
+        ],
+    )
+
+    @agent.tool_plain
+    def look_up() -> str:
+        return 'found'
+
+    result = await agent.run('hi', deps=_deps(), conversation_id='c1')
+
+    requests = [message for message in result.all_messages() if isinstance(message, ModelRequest)]
+    assert [request.metadata for request in requests] == [
+        {'__pydantic_ai__': {'recorded': 1}},
+        {'__pydantic_ai__': {'recorded': 3}},
+    ]
+
+
+@pytest.mark.parametrize('in_history', [False, True])
+async def test_prompt_after_repeated_failures_stores_only_itself(in_history: bool) -> None:
+    """pydantic-ai merges the loaded prompts of failed turns into one request. A prompt passed
+    separately is appended behind it, one sent inside `message_history` is merged into it."""
+    store = InMemoryStepStore()
+    prompts = ['a', 'b', 'c', 'd']
+    seen: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(_prompts(messages))
+        if len(seen) < len(prompts):
+            raise RuntimeError('boom')
+        return ModelResponse(parts=[TextPart(content='ok')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        deps_type=AppDeps,
+        capabilities=[
+            ConversationsCapability[AppDeps](registry=InMemoryConversationRegistry(), step_store=store, scope=SCOPE),
+            StepPersistence(store=PreparingStepStore(store, [NewMessagesPreparer()]), capture_frontier=True),
+        ],
+    )
+    previous: str | None = None
+    for prompt in prompts:
+        with pytest.raises(RuntimeError, match='boom') if prompt != 'd' else nullcontext():
+            await agent.run(
+                None if in_history else prompt,
+                message_history=[ModelRequest(parts=[UserPromptPart(content=prompt)])] if in_history else None,
+                deps=_deps(previous=previous) if previous else _deps(),
+                conversation_id='c1',
+                run_id=f'run-{prompt}',
+            )
+        previous = f'run-{prompt}'
+
+    assert seen[-1] == prompts
+    turns = await load_transcript(store, conversation_id='c1')
+    assert [_prompts(turn.messages) for turn in turns] == [['a'], ['b'], ['c'], ['d']]
+
+
 async def test_history_borne_prompt_gets_a_fresh_timestamp() -> None:
     """A trailing request that already carries a timestamp is re-stamped. A retry re-sends the
     previous attempt's timestamp (the Vercel adapter round-trips it through the UI message
@@ -1108,9 +1189,9 @@ async def test_agent_level_compaction_bounds_what_the_model_sees() -> None:
     """Harness compaction registered on the agent works as it does on any pydantic-ai run: run
     state holds the conversation, so the strategy sees it and bounds it.
 
-    8 turns, `SlidingWindowCompaction(max_messages=6, keep_messages=4)`. Uncompacted, the model
-    sees 1, 3, 5, 7, 9, 11, 13, 15 messages. Compacted, the first three turns are identical
-    (below the trigger); from turn 4 on `find_safe_cutoff` keeps the last 4 messages and
+    8 turns, `SlidingWindowCompaction(keep_messages=4)` asked for on every request. Uncompacted,
+    the model sees 1, 3, 5, 7, 9, 11, 13, 15 messages. Compacted, the first three turns are
+    identical (too short to lose a message); from turn 4 on `find_safe_cutoff` keeps the last 4 messages and
     `preserve_first_user_message` (default `True`) re-prepends the very first user turn, so every
     triggered turn settles at exactly 5.
     """
@@ -1130,7 +1211,7 @@ async def test_agent_level_compaction_bounds_what_the_model_sees() -> None:
         ConversationsCapability[AppDeps](
             registry=InMemoryConversationRegistry(), step_store=compacted_store, scope=SCOPE
         ),
-        extra_capabilities=(SlidingWindowCompaction(max_messages=6, keep_messages=4),),
+        extra_capabilities=(CompactionThreshold(tokens=1), SlidingWindowCompaction(keep_messages=4)),
     )
     previous = None
     for i in range(8):
@@ -1138,7 +1219,7 @@ async def test_agent_level_compaction_bounds_what_the_model_sees() -> None:
         previous = result.run_id
 
     counts = [len(messages) for messages in compacted_seen]
-    assert counts[:3] == [1, 3, 5]  # below the trigger: identical to the uncompacted run
+    assert counts[:3] == [1, 3, 5]  # too short to lose a message: identical to the uncompacted run
     assert counts[-3:] == [5, 5, 5]  # growth stopped
     assert counts[-1] < len(uncompacted_seen[-1])  # strictly bounded relative to the uncompacted run
 
@@ -1154,7 +1235,7 @@ async def test_agent_level_compaction_does_not_touch_the_snapshots() -> None:
         inner,
         seen,
         ConversationsCapability[AppDeps](registry=InMemoryConversationRegistry(), step_store=inner, scope=SCOPE),
-        extra_capabilities=(SlidingWindowCompaction(max_messages=6, keep_messages=4),),
+        extra_capabilities=(CompactionThreshold(tokens=1), SlidingWindowCompaction(keep_messages=4)),
     )
     results: list[AgentRunResult[str]] = []
     for i in range(8):

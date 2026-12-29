@@ -8,6 +8,7 @@ leaving it out; an explicit `None` starts a branch from nothing, as the first tu
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import Annotated, cast
 
 from pydantic import BaseModel, Field, create_model, field_serializer
@@ -103,35 +104,35 @@ def loaded_tail(history: Sequence[ModelMessage]) -> list[ModelRequest]:
     return tail
 
 
-def unmerge_loaded_tail(messages: list[ModelMessage], tail: Sequence[ModelRequest]) -> bool:
+def unmerge_loaded_tail(
+    messages: list[ModelMessage], tail: Sequence[ModelRequest], *, run_id: str | None = None
+) -> bool:
     """Split the request pydantic-ai merged out of `tail` back into `tail` (the original objects,
     with their stamps) and one request holding the remainder, if any.
 
-    pydantic-ai merges consecutive requests of `message_history` into one unstamped request at run
-    start: the loaded open request with a new message sent inside `message_history`, or two loaded
-    open requests with each other when no message was sent. Only a trailing unstamped request whose
-    parts begin with those of the tail requests missing from `messages` is split, since requests
-    with differing `instructions` stay apart; `False` otherwise.
+    pydantic-ai merges consecutive requests of `message_history` into one at run start: the loaded
+    open request with a new message sent inside `message_history`, or two loaded open requests with
+    each other when no message was sent. A prompt passed separately is appended behind the merged
+    request, so the search covers the trailing requests that are unstamped or carry `run_id`, the
+    new run's id. One is split only when its parts begin with those of the tail requests missing
+    from `messages`, since requests with differing `instructions` stay apart; `False` otherwise. The
+    remainder keeps the merged request's run id.
     """
-    if not tail or not messages:
-        return False
-    merged = messages[-1]
-    if not isinstance(merged, ModelRequest) or merged.run_id is not None:
-        return False
     pending = [request for request in tail if not any(message is request for message in messages)]
     if not pending:
         return False
     tail_parts = [part for request in pending for part in request.parts]
-    if len(merged.parts) < len(tail_parts):
-        return False
-    for own, loaded in zip(merged.parts, tail_parts, strict=False):
-        if own is not loaded and own != loaded:
+    for index in range(len(messages) - 1, -1, -1):
+        merged = messages[index]
+        if not isinstance(merged, ModelRequest) or merged.run_id not in (None, run_id):
             return False
-    restored: list[ModelMessage] = [*pending]
-    if rest := merged.parts[len(tail_parts) :]:
-        restored.append(ModelRequest(parts=list(rest), instructions=merged.instructions, metadata=merged.metadata))
-    messages[-1:] = restored
-    return True
+        if merged.parts[: len(tail_parts)] == tail_parts:
+            restored: list[ModelMessage] = [*pending]
+            if rest := merged.parts[len(tail_parts) :]:
+                restored.append(replace(merged, parts=list(rest)))
+            messages[index : index + 1] = restored
+            return True
+    return False
 
 
 def has_user_prompt(message: ModelMessage) -> bool:

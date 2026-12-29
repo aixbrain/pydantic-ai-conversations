@@ -23,8 +23,8 @@ class PostgresConversationStepStore(PostgresStepStore):
     Takes the same asyncpg-compatible pool as the harness store and passes every constructor
     argument through unchanged, so this subclass is a strict superset of it. Media payloads are
     content-addressed and may be shared across runs, so `delete_runs` leaves them to the store's
-    own garbage collection (`stores.py`). Snapshot messages are content-addressed too, and
-    `delete_runs` deletes those no other run's snapshot references.
+    own garbage collection (`stores.py`). Snapshot messages and long `instructions` are
+    content-addressed too, and `delete_runs` deletes those no other run's snapshot references.
     """
 
     transient_errors = STEP_STORE_TRANSIENT_ERRORS
@@ -35,9 +35,10 @@ class PostgresConversationStepStore(PostgresStepStore):
             return
         await self._ensure_schema()
         # One transaction, so a failure partway leaves every row of the run for a retried purge.
-        # The messages go first, as they are found through the snapshots.
+        # The shared rows go first, as they are found through the snapshots.
         async with self._pool.acquire() as connection, connection.transaction():
-            await self._delete_unshared_messages(connection, ids)
+            await self._delete_unshared(connection, ids, 'message_refs', self._messages_table)
+            await self._delete_unshared(connection, ids, 'instruction_refs', self._instructions_table)
             for table in (
                 self._events_table,
                 self._snapshots_table,
@@ -47,18 +48,21 @@ class PostgresConversationStepStore(PostgresStepStore):
             ):
                 await connection.execute(f'DELETE FROM {table} WHERE run_id = ANY($1::text[])', ids)
 
-    async def _delete_unshared_messages(self, connection: PostgresConnection, run_ids: list[str]) -> None:
-        """Delete the stored messages the runs' snapshots reference and no other run's snapshot does.
+    async def _delete_unshared(
+        self, connection: PostgresConnection, run_ids: list[str], refs_key: str, table: str
+    ) -> None:
+        """Delete the rows of `table` the runs' snapshots reference and no other run's snapshot does.
 
-        `PostgresStepStore` keeps each message once in `{table}_messages`, keyed by its SHA-256, so
-        identical messages in two runs are one row. A snapshot's `messages` column holds
-        `{"message_refs": [...]}`; a row from a harness release that kept the history inline holds a
-        JSON list, which has no `message_refs` and so references nothing. Finding the shared keys
+        `PostgresStepStore` keeps each message once in `{table}_messages` and each long
+        `instructions` text once in `{table}_instructions`, keyed by SHA-256, so identical ones in
+        two runs are one row. A snapshot's `messages` column holds `{"message_refs": [...]}`, plus
+        `instruction_refs` when it has any; a row from a harness release that kept the history
+        inline holds a JSON list, which has neither and so references nothing. Finding the shared keys
         reads every other snapshot once, and only when the runs stored anything; a purge is rare
-        enough for that. A concurrent save in another run can end up referencing a message deleted
+        enough for that. A concurrent save in another run can end up referencing a row deleted
         here; docs/deleting.md says why that is accepted.
         """
-        refs = "jsonb_array_elements_text((snapshot.messages::jsonb) -> 'message_refs') AS ref(sha256)"
+        refs = f"jsonb_array_elements_text((snapshot.messages::jsonb) -> '{refs_key}') AS ref(sha256)"
         own = [
             str(row[0])
             for row in await connection.fetch(
@@ -74,7 +78,7 @@ class PostgresConversationStepStore(PostgresStepStore):
             f'  SELECT DISTINCT ref.sha256 FROM {self._snapshots_table} AS snapshot, {refs}'
             f'  WHERE NOT (snapshot.run_id = ANY($1::text[])) AND ref.sha256 = ANY($2::text[])'
             f') '
-            f'DELETE FROM {self._messages_table} '
+            f'DELETE FROM {table} '
             f'WHERE sha256 = ANY($2::text[]) AND sha256 NOT IN (SELECT sha256 FROM shared)',
             run_ids,
             own,
