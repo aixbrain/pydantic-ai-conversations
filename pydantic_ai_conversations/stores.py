@@ -171,6 +171,13 @@ class PreparingStepStore:
         return getattr(self._inner, name)
 
 
+def underlying_store(store: StepStore) -> StepStore:
+    """The store `store` writes to once every `PreparingStepStore` around it is taken off."""
+    while isinstance(store, PreparingStepStore):
+        store = store._inner  # pyright: ignore[reportPrivateUsage]
+    return store
+
+
 class NewMessagesPreparer:
     """Reduces every snapshot to the run's new messages: the suffix from the first message
     stamped with the snapshot's `run_id`. That is the run's `result.new_messages()`, except that

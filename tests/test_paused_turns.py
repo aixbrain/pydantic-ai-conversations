@@ -256,6 +256,17 @@ async def test_a_capability_composed_by_hand_saves_the_pause_through_the_prepare
     assert _returns((await chat.turns())['paused'].messages) == {'read_note': '***'}
 
 
+async def test_a_pause_is_saved_to_the_conversations_store_beside_another_step_persistence() -> None:
+    registry, store, other = InMemoryConversationRegistry(), InMemoryStepStore(), InMemoryStepStore()
+    feature = ConversationsFeature(registry=registry, step_store=store)
+    chat = Chat([StepPersistence(id='audit', store=other), *feature.capabilities()], registry, store)
+    await chat.pause()
+
+    assert await chat.go_on('approved', approved=True) == 'done'
+    assert chat.ran == ['read_note', 'write_note']
+    assert await other.latest_snapshot(run_id='paused', include_interrupted=True) is None
+
+
 async def test_a_resume_that_adds_nothing_saves_no_snapshot() -> None:
     chat = _by_hand()
     await chat.pause()

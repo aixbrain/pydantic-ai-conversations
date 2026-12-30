@@ -55,6 +55,7 @@ from pydantic_ai_conversations._transient import is_transient
 from pydantic_ai_conversations.errors import ConversationNotFound, RegistryUnavailable
 from pydantic_ai_conversations.registry import ConversationRegistry, RunPhase, TurnError
 from pydantic_ai_conversations.scope import HasUserId, ScopeField, build_namespace
+from pydantic_ai_conversations.stores import underlying_store
 
 _logger = logging.getLogger(__name__)
 # Where pydantic-ai's UI adapters keep the client's id for a message: a key in the metadata namespace
@@ -365,22 +366,25 @@ class ConversationsCapability(AbstractCapability[DepsT]):
         only the open calls, could not continue it. `interrupted` is the state `StepPersistence`
         gives open calls; readers take it because the turn is `answered`.
 
-        The save goes to the store of the run's own `StepPersistence`, not to `step_store`, which
-        may lack the write seam in a composition by hand and would then miss its preparers.
+        The save goes through the `StepPersistence` that writes to `step_store`, because `step_store`
+        itself may lack the write seam in a composition by hand and would then miss its preparers.
+        An app may run a second `StepPersistence` on another store, which no reader here looks at.
         """
         if ctx.run_id is None or not has_open_calls(messages) or not isinstance(messages[-1], ModelRequest):
             return
         length = _turn_length(ctx, messages)
         if not length:
             return  # resumed without an answer, so the run added nothing
-        persistence = next((c for c in ctx.capabilities.values() if isinstance(c, StepPersistence)), None)
-        if persistence is None:
+        target = underlying_store(self.step_store)
+        stores = [c.store for c in ctx.capabilities.values() if isinstance(c, StepPersistence)]
+        write_store = next((store for store in stores if underlying_store(store) is target), None)
+        if write_store is None:
             _logger.warning(
-                'run %s has no StepPersistence among its capabilities; tool results of its paused turn are not saved',
+                'run %s has no StepPersistence on the step store; tool results of its paused turn are not saved',
                 ctx.run_id,
             )
             return
-        await persistence.store.save_snapshot(
+        await write_store.save_snapshot(
             ContinuableSnapshot(
                 run_id=ctx.run_id,
                 step_index=ctx.run_step,
