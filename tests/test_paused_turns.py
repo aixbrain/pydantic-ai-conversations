@@ -237,15 +237,14 @@ async def test_the_features_preparers_see_the_end_of_a_paused_turn() -> None:
     assert _returns((await chat.turns())['paused'].messages) == {'read_note': '***'}
 
 
-def _by_hand(*preparers: SnapshotPreparer, persistence: bool = True) -> Chat:
-    """Composed without the feature: the capability holds the bare store, only `StepPersistence` the seam."""
+def _by_hand(*preparers: SnapshotPreparer, bare: bool = False) -> Chat:
+    """Composed without the feature; `bare` gives the capability the store without the write seam."""
     registry, store = InMemoryConversationRegistry(), InMemoryStepStore()
+    seam = PreparingStepStore(store, [NewMessagesPreparer(), *preparers])
     capabilities: list[AbstractCapability[AppDeps]] = [
-        ConversationsCapability[AppDeps](registry=registry, step_store=store, scope=SCOPE)
+        ConversationsCapability[AppDeps](registry=registry, step_store=store if bare else seam, scope=SCOPE),
+        StepPersistence(store=seam, capture_frontier=True),
     ]
-    if persistence:
-        seam = PreparingStepStore(store, [NewMessagesPreparer(), *preparers])
-        capabilities.append(StepPersistence(store=seam, capture_frontier=True))
     return Chat(capabilities, registry, store)
 
 
@@ -254,6 +253,14 @@ async def test_a_capability_composed_by_hand_saves_the_pause_through_the_prepare
     await chat.pause()
 
     assert _returns((await chat.turns())['paused'].messages) == {'read_note': '***'}
+
+
+async def test_a_pause_is_not_saved_past_the_write_seam(caplog: pytest.LogCaptureFixture) -> None:
+    chat = _by_hand(_Redact(), bare=True)
+    await chat.pause()
+
+    assert _returns((await chat.turns())['paused'].messages) == {}
+    assert 'step_store is not a PreparingStepStore' in caplog.text
 
 
 async def test_a_pause_is_saved_to_the_conversations_store_beside_another_step_persistence() -> None:
@@ -273,12 +280,6 @@ async def test_a_resume_that_adds_nothing_saves_no_snapshot() -> None:
     await chat.go_on('again')
 
     assert await chat.store.latest_snapshot(run_id='again', include_interrupted=True) is None
-
-
-async def test_a_pause_without_step_persistence_is_logged(caplog: pytest.LogCaptureFixture) -> None:
-    await _by_hand(persistence=False).pause()
-
-    assert 'run paused has no StepPersistence' in caplog.text
 
 
 class _FailsAtThePause(InMemoryStepStore):

@@ -51,13 +51,14 @@ def _agent(
         seen.append(list(messages))
         return ModelResponse(parts=[TextPart(content='ok')])
 
+    # The write seam the feature would otherwise wire: snapshots stay per-turn batches.
+    write_store = PreparingStepStore(store, [NewMessagesPreparer()])
     return Agent(
         FunctionModel(model_fn),
         deps_type=StandaloneDeps,
         capabilities=[
-            # The write seam the feature would otherwise wire: snapshots stay per-turn batches.
-            ConversationsCapability[StandaloneDeps](registry=registry, step_store=store, scope=SCOPE),
-            StepPersistence(store=PreparingStepStore(store, [NewMessagesPreparer()]), capture_frontier=True),
+            ConversationsCapability[StandaloneDeps](registry=registry, step_store=write_store, scope=SCOPE),
+            StepPersistence(store=write_store, capture_frontier=True),
         ],
     )
 
