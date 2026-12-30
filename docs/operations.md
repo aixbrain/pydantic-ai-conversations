@@ -75,13 +75,17 @@ sees them; run tracing comes from pydantic-ai and the harness.
 
 ## Version pins
 
-`pydantic-ai-harness` is pinned to one 0.x minor. The package relies on four harness behaviours
+`pydantic-ai-harness` is pinned to one minor. The package relies on four harness behaviours
 that a later minor may change: `list_runs` sorted by start time, `latest_snapshot` returning
-complete snapshots unless asked otherwise, the absence of a delete primitive, and
+complete snapshots unless asked otherwise, the absence of a per-run delete primitive, and
 `StepPersistence` adopting the run's own id when given no `agent_name`. Each harness release
-0.N pins pydantic-ai-slim 2.N, so the harness pin fixes the pydantic-ai version too.
+pins one pydantic-ai-slim version exactly, so the harness pin fixes the pydantic-ai version too.
 
-`pydantic-ai-app-factory` is pinned to a 0.x minor as well. The current ranges are in
+Harness 1.x stores `instructions` of 1 KB or more apart from the messages. The PostgreSQL step
+store creates a table for them on first use, so its database user needs the right to create one,
+and a release on harness 0.71 cannot read a conversation saved with them.
+
+`pydantic-ai-app-factory` is pinned to a 0.x minor. The current ranges are in
 [pyproject.toml](https://github.com/aixbrain/pydantic-ai-conversations/blob/main/pyproject.toml).
 
 Going deeper: [Backends](backends.md) for per-backend connection ownership.

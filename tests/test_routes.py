@@ -772,7 +772,7 @@ async def test_ui_messages_of_a_retried_failed_turn_carry_distinct_ids() -> None
 
 
 async def test_stamping_keeps_application_metadata() -> None:
-    """Only the UI adapters' reserved namespace is dropped from the stamped request; application keys stay."""
+    """Only the UI message id is dropped from the stamped request; application keys stay."""
     registry, store = InMemoryConversationRegistry(), InMemoryStepStore()
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

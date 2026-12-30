@@ -27,7 +27,7 @@ import logging
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Any, Protocol, TypeVar
+from typing import Any, Protocol, TypeVar, cast
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelRequest
@@ -55,8 +55,10 @@ from pydantic_ai_conversations.registry import ConversationRegistry, RunPhase, T
 from pydantic_ai_conversations.scope import HasUserId, ScopeField, build_namespace
 
 _logger = logging.getLogger(__name__)
-# The metadata namespace pydantic-ai's UI adapters reserve for their own state.
+# Where pydantic-ai's UI adapters keep the client's id for a message: a key in the metadata namespace
+# the framework reserves, which also holds state that later requests read.
 _RESERVED_METADATA = '__pydantic_ai__'
+_UI_MESSAGE_ID = 'ui_message_id'
 
 
 FailureDescriber = Callable[[BaseException], TurnError | None]
@@ -126,6 +128,16 @@ def _previous_run_required() -> AgentError:
         'previous_run_id is required after the first turn of a conversation.',
         http_status=422,
     )
+
+
+def _without_ui_message_id(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+    """`metadata` without the client's message id; everything else in it is kept."""
+    reserved = (metadata or {}).get(_RESERVED_METADATA)
+    if metadata is None or not isinstance(reserved, dict) or _UI_MESSAGE_ID not in reserved:
+        return metadata
+    kept = {key: value for key, value in cast('dict[str, Any]', reserved).items() if key != _UI_MESSAGE_ID}
+    rest = {key: value for key, value in metadata.items() if key != _RESERVED_METADATA}
+    return ({**rest, _RESERVED_METADATA: kept} if kept else rest) or None
 
 
 def _prompt_required() -> AgentError:
@@ -291,34 +303,37 @@ class ConversationsCapability(AbstractCapability[DepsT]):
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         """Split the loaded open requests back out of the request pydantic-ai merged them into,
-        then stamp the run's unstamped trailing requests with its run id and a fresh timestamp.
+        then give the run's own trailing requests its run id and a fresh timestamp.
 
-        Without the split, the merged request would take this run's id and store the loaded open
-        requests again as this run's turn. pydantic-ai stamps a prompt sent inside
-        `message_history` only after this hook, and a frontier save holding no message of the run
-        is dropped at the write seam. `__pydantic_ai__` metadata is removed because the Vercel
-        adapter derives a message's id from the client id kept there, so a retry of one message
-        would render under the previous attempt's id.
+        Without the split, the merged request, which carries this run's id, would store the loaded
+        open requests again as this run's turn. The UI message id in the metadata is removed because
+        the Vercel adapter gives the stored message that id, so a retry of one message would render
+        under the previous attempt's id.
         """
         messages = ctx.messages
         if self._run_loaded_tail:
             # Only the first model request can hold the merged request; later ones follow a response.
-            unmerge_loaded_tail(messages, self._run_loaded_tail)
+            if not unmerge_loaded_tail(messages, self._run_loaded_tail, run_id=ctx.run_id):
+                _logger.warning(
+                    'run %s: a capability changed or removed unanswered messages loaded from conversation %s; '
+                    'if it changed them, they are stored again with this turn',
+                    ctx.run_id,
+                    ctx.conversation_id,
+                )
             self._run_loaded_tail = []
         start = len(messages)
-        while start and isinstance(messages[start - 1], ModelRequest) and messages[start - 1].run_id is None:
+        own = (None, ctx.run_id)
+        while start and isinstance(messages[start - 1], ModelRequest) and messages[start - 1].run_id in own:
             start -= 1
         for index in range(start, len(messages)):
             request = messages[index]
             assert isinstance(request, ModelRequest)
             # Mutated in place, as pydantic-ai's own stamping does: run state, the request about to
             # be sent, and the harness's at-failure stash all hold this object. A remainder split
-            # off above is held by run state alone; pydantic-ai stamps the merged request it sends.
+            # off above is held by run state alone.
             request.run_id = ctx.run_id
             request.timestamp = datetime.now(UTC)
-            if request.metadata and _RESERVED_METADATA in request.metadata:
-                metadata = {key: value for key, value in request.metadata.items() if key != _RESERVED_METADATA}
-                request.metadata = metadata or None
+            request.metadata = _without_ui_message_id(request.metadata)
         return request_context
 
     async def after_run(self, ctx: RunContext[DepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:

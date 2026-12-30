@@ -1,6 +1,7 @@
 """The shipped PostgreSQL step store: the two extras `stores.py` discovers on the harness store."""
 
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from typing import cast
 from uuid import uuid4
 
@@ -132,6 +133,27 @@ async def test_delete_runs_keeps_a_message_another_run_still_references(
     assert [text for text in await _stored_texts(pool, table) if 'own' in text] == []
     snapshot = await store.latest_snapshot(run_id='r2')
     assert snapshot is not None and snapshot.messages == [shared]
+
+
+async def test_delete_runs_deletes_long_instructions_no_other_run_references(
+    store: PostgresConversationStepStore, pool: asyncpg.Pool, table: str
+) -> None:
+    """Long `instructions` are stored once, outside the message. They can name the user, so a purge
+    deletes them, but keeps those another run's snapshot still needs to load."""
+    shared, own = 'shared ' * 200, 'own ' * 300
+    kept = ModelRequest(parts=[UserPromptPart(content='kept')], instructions=shared)
+    await _save(store, 'r1', [replace(_prompt('a'), instructions=shared), replace(_prompt('b'), instructions=own)])
+    await _save(store, 'r2', [kept])
+    assert await _rows(pool, table, 'instructions') == 2
+
+    await store.delete_runs(run_ids=['r1'])
+
+    assert await _rows(pool, table, 'instructions') == 1
+    snapshot = await store.latest_snapshot(run_id='r2')
+    assert snapshot is not None and snapshot.messages == [kept]
+
+    await store.delete_runs(run_ids=['r2'])
+    assert await _rows(pool, table, 'instructions') == 0
 
 
 async def test_delete_runs_ignores_message_keys_in_a_history_held_inline(

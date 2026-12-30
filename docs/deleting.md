@@ -28,9 +28,10 @@ It runs three steps in order:
 1. The registry tombstones the entry and deletes its turn records. This goes first so the
    conversation is unreachable even if a later step fails.
 2. If the step store supports deletion, the conversation's runs are removed: events,
-   snapshots and their messages, tool effects, and the harness's record of saved snapshot
-   keys. The shipped SQLite, MongoDB, and PostgreSQL stores do; a store without `delete_runs`
-   keeps the snapshots. See [Extending](extending.md#your-own-step-store) for adding it.
+   snapshots with their messages and `instructions`, tool effects, and the harness's record of
+   saved snapshot keys. The shipped SQLite, MongoDB, and PostgreSQL stores do; a store without
+   `delete_runs` keeps the snapshots. See [Extending](extending.md#your-own-step-store) for
+   adding it.
 3. The cleanup hooks run.
 
 The runs removed are the conversation's own plus every run spawned from them, transitively:
@@ -50,11 +51,13 @@ runs.
   surviving history.
 - Media the step store keeps outside the snapshots (files and images, content-addressed and
   possibly shared between runs) is left to the store's own garbage collection.
-- The MongoDB and PostgreSQL step stores keep each snapshot message once, shared by every run
-  whose snapshots contain it, so a purge keeps the messages another run's snapshot still
-  references. A snapshot another run saves while the purge runs can reference a message the
-  purge deletes, and then fails to load. Each snapshot holds only its own run's turn, so runs
-  rarely share a message, and the purge does not guard against that case.
+- The MongoDB and PostgreSQL step stores keep each snapshot message and each `instructions` text
+  of 1 KB or more once, shared by every run whose snapshots contain it, so a purge keeps those
+  another run's snapshot still references. A snapshot another run saves while the purge runs can
+  reference one the purge deletes, and then fails to load. That takes a text only the purged runs
+  had stored until then, so it is rare, and the purge does not guard against it. With
+  `max_snapshots_per_run` set, text that only a pruned snapshot referenced also stays, because the
+  purge finds it through the snapshots; leave the option unset where a purge must erase everything.
 - With the MongoDB step store, a `delete_runs` that fails midway leaves the rest of the run in
   place until the purge is retried. It deletes the run records last, and a retried purge finds
   the runs through those records. The SQLite and PostgreSQL stores delete in one transaction.

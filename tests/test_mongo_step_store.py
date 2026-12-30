@@ -1,6 +1,7 @@
 """The shipped MongoDB step store: the two extras `stores.py` discovers on the harness store."""
 
 import json
+from dataclasses import replace
 from typing import Any
 from uuid import uuid4
 
@@ -157,6 +158,27 @@ async def test_delete_runs_checks_every_message_of_a_long_run(mongo_url: str) ->
     assert len(await _stored_texts(store)) == 1
     snapshot = await store.latest_snapshot(run_id='r2')
     assert snapshot is not None and snapshot.messages == [messages[-1]]
+
+
+async def test_delete_runs_deletes_long_instructions_no_other_run_references(mongo_url: str) -> None:
+    """Long `instructions` are stored once, outside the message. They can name the user, so a purge
+    deletes them, but keeps those another run's snapshot still needs to load."""
+    store = _store(mongo_url)
+    instructions = store._db['snapshot_instructions']
+    shared, own = 'shared ' * 200, 'own ' * 300
+    kept = ModelRequest(parts=[UserPromptPart(content='kept')], instructions=shared)
+    await _save(store, 'r1', [replace(_prompt('a'), instructions=shared), replace(_prompt('b'), instructions=own)])
+    await _save(store, 'r2', [kept])
+    assert await instructions.count_documents({}) == 2
+
+    await store.delete_runs(run_ids=['r1'])
+
+    assert await instructions.count_documents({}) == 1
+    snapshot = await store.latest_snapshot(run_id='r2')
+    assert snapshot is not None and snapshot.messages == [kept]
+
+    await store.delete_runs(run_ids=['r2'])
+    assert await instructions.count_documents({}) == 0
 
 
 async def test_delete_runs_ignores_message_keys_in_a_history_held_inline(mongo_url: str) -> None:
