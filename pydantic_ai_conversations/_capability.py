@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Collection, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol, TypeVar, cast
@@ -35,13 +36,14 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import RunContext
 from pydantic_ai_app_factory import AgentError, ErrorHandlers, to_agent_error
-from pydantic_ai_harness.step_persistence import StepStore
+from pydantic_ai_harness.step_persistence import ContinuableSnapshot, StepPersistence, StepStore
 
 from pydantic_ai_conversations._lineage import (
     PREVIOUS_RUN_ID,
     UNSET,
     PreviousRunRequired,
     RunNotFound,
+    has_open_calls,
     has_user_prompt,
     is_resumable,
     loaded_tail,
@@ -337,7 +339,7 @@ class ConversationsCapability(AbstractCapability[DepsT]):
         return request_context
 
     async def after_run(self, ctx: RunContext[DepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
-        """Update the listing digest and resolve the turn to `answered`.
+        """Save the end of a paused turn, update the listing digest, and resolve the turn to `answered`.
 
         `message_count_delta` is read back from the stored turn (`_stored_count`), tool traffic
         included, so the listing counts what the preparer chain left in the store, the same figure
@@ -346,9 +348,47 @@ class ConversationsCapability(AbstractCapability[DepsT]):
         conversation_id = ctx.conversation_id
         if conversation_id is None:
             return result
+        try:
+            await self._save_paused_turn(ctx, result.all_messages())
+        except BaseException as error:
+            # pydantic-ai calls no error hook for an `after_run` that raises, so the turn would stay `started`.
+            return await self.on_run_error(ctx, error=error)
         await self._update_digest(ctx, conversation_id, await self._stored_count(ctx, answered=True))
         await self._record_phase(ctx, 'answered')
         return result
+
+    async def _save_paused_turn(self, ctx: RunContext[DepsT], messages: list[ModelMessage]) -> None:
+        """Save a run that ends with some calls of its last response settled and others open.
+
+        `StepPersistence` saves the response before its tools run and skips an end with open calls,
+        so without this the turn would lack the settled results, and an approval, which answers
+        only the open calls, could not continue it. `interrupted` is the state `StepPersistence`
+        gives open calls; readers take it because the turn is `answered`.
+
+        The save goes to the store of the run's own `StepPersistence`, not to `step_store`, which
+        may lack the write seam in a composition by hand and would then miss its preparers.
+        """
+        if ctx.run_id is None or not has_open_calls(messages) or not isinstance(messages[-1], ModelRequest):
+            return
+        length = _turn_length(ctx, messages)
+        if not length:
+            return  # resumed without an answer, so the run added nothing
+        persistence = next((c for c in ctx.capabilities.values() if isinstance(c, StepPersistence)), None)
+        if persistence is None:
+            _logger.warning(
+                'run %s has no StepPersistence among its capabilities; tool results of its paused turn are not saved',
+                ctx.run_id,
+            )
+            return
+        await persistence.store.save_snapshot(
+            ContinuableSnapshot(
+                run_id=ctx.run_id,
+                step_index=ctx.run_step,
+                messages=deepcopy(messages[-length:]),
+                conversation_id=ctx.conversation_id,
+                state='interrupted',
+            )
+        )
 
     async def on_run_error(self, ctx: RunContext[DepsT], *, error: BaseException) -> AgentRunResult[Any]:
         """Resolve the run's turn to `failed` with the `describe_failure` reason, then re-raise
