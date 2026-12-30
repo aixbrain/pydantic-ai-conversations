@@ -12,7 +12,15 @@ from dataclasses import replace
 from typing import Annotated, cast
 
 from pydantic import BaseModel, Field, create_model, field_serializer
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelRequestPart, SystemPromptPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelRequestPart,
+    ModelResponse,
+    SystemPromptPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 
 from pydantic_ai_conversations.registry import TurnRecord
 
@@ -175,6 +183,19 @@ def has_user_prompt(message: ModelMessage) -> bool:
     return isinstance(message, ModelRequest) and any(isinstance(part, UserPromptPart) for part in message.parts)
 
 
+def has_open_calls(history: Sequence[ModelMessage]) -> bool:
+    """Whether a tool call of the last response in `history` has no result yet.
+
+    Earlier responses do not count: a new message sent past a pause leaves its calls without a
+    stored result for good."""
+    settled: set[str] = set()
+    for message in reversed(history):
+        if isinstance(message, ModelResponse):
+            return any(call.tool_call_id not in settled for call in message.tool_calls)
+        settled.update(part.tool_call_id for part in message.parts if isinstance(part, ToolReturnPart))
+    return False
+
+
 def is_resumable(history: Sequence[ModelMessage], *, answered: bool = False) -> bool:
     """Whether a run can proceed from `history` without a new prompt.
 
@@ -182,10 +203,11 @@ def is_resumable(history: Sequence[ModelMessage], *, answered: bool = False) -> 
     a suspended turn. On a plain answer it would only send an instructions-only request or replay
     the answer, so the capability asks for a new message there. `answered` says the turn the
     history ends with was answered: a trailing request is then the final-result tool's return of a
-    `ToolOutput` run, which has nothing to resume either."""
+    `ToolOutput` run, which has nothing to resume either, unless a call is still open, which makes
+    it a pause."""
     if not history:
         return False
     last = history[-1]
     if isinstance(last, ModelRequest):
-        return not answered
+        return not answered or has_open_calls(history)
     return bool(last.tool_calls) or last.state == 'suspended'

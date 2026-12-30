@@ -49,10 +49,12 @@ wrote it, when it started, the turn it builds on, its phase, and why it failed i
 
 The harness saves snapshots of a run's message list: before the first model request, so a
 prompt survives a run that fails before answering; after each tool round, once every call in
-it has returned; and when the run ends. This package puts one write seam in front of the store,
-`PreparingStepStore`, whose first transform, `NewMessagesPreparer`, cuts every snapshot down
-to the run's new messages before it is saved. They start at the first message stamped with the
-run's `run_id`, and everything from there on is stored. A message ahead of that point is not,
+it has returned; and when the run ends. The harness skips the end of a run that pauses with some
+calls settled and others open, so `ConversationsCapability` saves that one. This package puts one
+write seam in front of the store, `PreparingStepStore`, whose first transform,
+`NewMessagesPreparer`, cuts every snapshot down to the run's new messages before it is saved.
+They start at the first message stamped with the run's `run_id`, and everything from there on is
+stored. A message ahead of that point is not,
 such as a summary that compaction puts at the start of the list. The latest snapshot of a run is therefore that turn's message batch, and a conversation's
 history is the batches of its turns concatenated. Stored snapshots are never rewritten
 afterwards; what lies in the store is what every reader sees.

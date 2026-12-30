@@ -67,8 +67,11 @@ the sequence is:
 3. The server loads the pending calls from the store, runs the tool, and streams the answer as
    a new turn whose `previous_run_id` is the paused turn.
 
-The client holds no history for this. Approval parts are an AI SDK 6 shape, so the app needs
-`vercel_sdk_version=6` or later on `create_agent_app`; the default is 5.
+The client holds no history for this. Calls in the same response that need no approval run before
+the pause; their results are stored with the paused turn, so they do not run again.
+
+Approval parts are an AI SDK 6 shape, so the app needs `vercel_sdk_version=6` or later on
+`create_agent_app`; the default is 5.
 
 ## What the model sees
 

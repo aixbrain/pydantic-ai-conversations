@@ -64,7 +64,8 @@ ConversationsCapability[DepsT](
 
 `DepsT` must satisfy `SupportsConversationDeps`: a `user: HasUserId` property and an
 `extras: Mapping[str, Any]` property. The app factory's `AppDeps` does. The capability must
-precede `StepPersistence(capture_frontier=True)` on the agent; it only reads from `step_store`.
+precede `StepPersistence(capture_frontier=True)` on the agent and share its `PreparingStepStore` as
+`step_store`, through which it saves the end of a turn paused for approval.
 
 ## `build_conversation_router`
 

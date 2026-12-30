@@ -296,23 +296,26 @@ from pydantic_ai_conversations import (
 
 scope = parse_scope(('user.org_id',))
 registry, store = InMemoryConversationRegistry(), InMemoryStepStore()
+write_store = PreparingStepStore(store, [NewMessagesPreparer()])
 agent = Agent(
     'test',
     deps_type=MyDeps,
     capabilities=[
-        ConversationsCapability[MyDeps](registry=registry, step_store=store, scope=scope),
-        StepPersistence(store=PreparingStepStore(store, [NewMessagesPreparer()]), capture_frontier=True),
+        ConversationsCapability[MyDeps](registry=registry, step_store=write_store, scope=scope),
+        StepPersistence(store=write_store, capture_frontier=True),
     ],
 )
 app = FastAPI()
 app.include_router(build_conversation_router(registry=registry, step_store=store, scope=scope, auth=current_user))
 ```
 
-Three things the feature does for you have to be kept by hand:
+Four things the feature does for you have to be kept by hand:
 
 - The capability goes before `StepPersistence`, so the prompt is stamped before the harness
   saves it. `capture_frontier=True` makes the harness save the request before the first model
   call.
+- The capability and `StepPersistence` get the same `PreparingStepStore`, because the capability
+  saves the end of a turn paused for approval; on a bare store it logs a warning and does not save.
 - `StepPersistence` takes no `agent_name` and no `run_id`, so its run id stays the one the
   registry keys on.
 - `auth` is the exact callable the app guards with, because FastAPI caches a dependency per

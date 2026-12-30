@@ -12,7 +12,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 
-from pydantic_ai_conversations._lineage import loaded_tail, unmerge_loaded_tail
+from pydantic_ai_conversations._lineage import is_resumable, loaded_tail, unmerge_loaded_tail
 
 
 def _req(*parts: ModelRequestPart, run_id: str | None = None) -> ModelRequest:
@@ -160,3 +160,21 @@ def test_unmerge_restores_only_the_tail_requests_that_were_merged() -> None:
 
     assert messages[0] is first and messages[1] is second
     assert len(messages) == 3 and messages[2].parts == [new_part] and messages[2].run_id is None
+
+
+def _call(*call_ids: str) -> ModelResponse:
+    return ModelResponse(parts=[ToolCallPart(tool_name='t', args={}, tool_call_id=call_id) for call_id in call_ids])
+
+
+def _return(call_id: str) -> ModelRequest:
+    return _req(ToolReturnPart(tool_name='t', content='x', tool_call_id=call_id))
+
+
+def test_an_answered_turn_is_resumable_while_a_call_of_its_last_response_is_open() -> None:
+    assert is_resumable([_call('a', 'b'), _return('a')], answered=True)
+    assert not is_resumable([_call('a', 'b'), _return('a'), _return('b')], answered=True)
+
+
+def test_calls_left_open_by_an_earlier_pause_do_not_make_a_later_answer_resumable() -> None:
+    skipped = [_call('a'), _req(UserPromptPart(content='never mind'))]
+    assert not is_resumable([*skipped, _call('final'), _return('final')], answered=True)
