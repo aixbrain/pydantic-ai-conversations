@@ -313,7 +313,13 @@ class ConversationsCapability(AbstractCapability[DepsT]):
         messages = ctx.messages
         if self._run_loaded_tail:
             # Only the first model request can hold the merged request; later ones follow a response.
-            unmerge_loaded_tail(messages, self._run_loaded_tail, run_id=ctx.run_id)
+            if not unmerge_loaded_tail(messages, self._run_loaded_tail, run_id=ctx.run_id):
+                _logger.warning(
+                    'run %s: a capability changed or removed unanswered messages loaded from conversation %s; '
+                    'if it changed them, they are stored again with this turn',
+                    ctx.run_id,
+                    ctx.conversation_id,
+                )
             self._run_loaded_tail = []
         start = len(messages)
         own = (None, ctx.run_id)

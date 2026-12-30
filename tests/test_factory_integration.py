@@ -12,7 +12,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.testclient import TestClient
 from pydantic_ai import Agent, DeferredToolRequests
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, SystemPromptPart, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_app_factory import AppDeps, UserContext, create_agent_app
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
@@ -23,6 +23,7 @@ from pydantic_ai_conversations import (
     ConversationsFeature,
     InMemoryConversationRegistry,
 )
+from pydantic_ai_conversations._loader import load_transcript
 
 
 def _auth() -> UserContext:
@@ -93,6 +94,41 @@ def _chat(client: TestClient, text: str, **extra: Any) -> tuple[str | None, str 
         if chunk.get('type') == 'error':
             error = chunk.get('errorText')
     return run_id, error
+
+
+async def test_chat_after_failed_turns_stores_only_the_new_message() -> None:
+    """The factory replaces the system prompt on every `/chat` run, and a dynamic one changes its
+    text, while the messages of the failed turns are still unanswered."""
+    seen: list[list[str]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        parts = [part for message in messages for part in message.parts]
+        seen.append([str(part.content) for part in parts if isinstance(part, SystemPromptPart | UserPromptPart)])
+        if len(seen) < 3:
+            raise RuntimeError('boom')
+        yield 'ok'
+
+    store = InMemoryStepStore()
+    feature = ConversationsFeature(registry=InMemoryConversationRegistry(), step_store=store)
+    agent: Agent[AppDeps, Any] = Agent(FunctionModel(stream_function=stream), deps_type=AppDeps)
+    agent.system_prompt(dynamic=True)(lambda: f'system {len(seen) + 1}')
+    client = TestClient(create_agent_app(agent, auth=_auth, features=[feature]))
+
+    first, _ = _chat(client, 'a')
+    second, _ = _chat(client, 'b', previousRunId=first)
+    third, error = _chat(client, 'c', previousRunId=second)
+
+    assert error is None and seen[-1] == ['system 3', 'a', 'b', 'c']
+    turns = await load_transcript(store, conversation_id='c1')
+    assert [(turn.run_id, _user_texts(turn.messages)) for turn in turns] == [
+        (first, ['a']),
+        (second, ['b']),
+        (third, ['c']),
+    ]
+
+
+def _user_texts(messages: list[ModelMessage]) -> list[object]:
+    return [part.content for message in messages for part in message.parts if isinstance(part, UserPromptPart)]
 
 
 def test_chat_names_the_previous_turn_with_the_camel_case_field() -> None:

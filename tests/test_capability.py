@@ -1076,6 +1076,24 @@ async def test_prompt_after_repeated_failures_stores_only_itself(in_history: boo
     assert [_prompts(turn.messages) for turn in turns] == [['a'], ['b'], ['c'], ['d']]
 
 
+async def test_a_capability_changing_loaded_open_prompts_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    class Redact(AbstractCapability[AppDeps]):
+        async def before_model_request(
+            self, ctx: RunContext[AppDeps], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.messages[:] = [ModelRequest(parts=[UserPromptPart(content='redacted')], run_id=ctx.run_id)]
+            return request_context
+
+    registry, store = InMemoryConversationRegistry(), InMemoryStepStore()
+    capability = ConversationsCapability[AppDeps](registry=registry, step_store=store, scope=SCOPE)
+    failing = _flaky_agent(registry, store, fail_on_call=1)
+    with pytest.raises(RuntimeError):
+        await failing.run('a', deps=_deps(), conversation_id='c1', run_id='run-a')
+    agent = _agent_with_capability(store, [], capability, extra_capabilities=(Redact(),))
+    await agent.run('b', deps=_deps(previous='run-a'), conversation_id='c1', run_id='run-b')
+    assert 'run run-b: a capability changed or removed unanswered messages' in caplog.text
+
+
 async def test_history_borne_prompt_gets_a_fresh_timestamp() -> None:
     """A trailing request that already carries a timestamp is re-stamped. A retry re-sends the
     previous attempt's timestamp (the Vercel adapter round-trips it through the UI message

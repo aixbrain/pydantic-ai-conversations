@@ -12,7 +12,7 @@ from dataclasses import replace
 from typing import Annotated, cast
 
 from pydantic import BaseModel, Field, create_model, field_serializer
-from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelRequestPart, SystemPromptPart, UserPromptPart
 
 from pydantic_ai_conversations.registry import TurnRecord
 
@@ -107,32 +107,63 @@ def loaded_tail(history: Sequence[ModelMessage]) -> list[ModelRequest]:
 def unmerge_loaded_tail(
     messages: list[ModelMessage], tail: Sequence[ModelRequest], *, run_id: str | None = None
 ) -> bool:
-    """Split the request pydantic-ai merged out of `tail` back into `tail` (the original objects,
-    with their stamps) and one request holding the remainder, if any.
+    """Take the parts of the loaded `tail` back out of the new run's requests (the trailing ones that
+    are unstamped or carry `run_id`) and put them in front as requests with their original stamps.
 
     pydantic-ai merges consecutive requests of `message_history` into one at run start: the loaded
-    open request with a new message sent inside `message_history`, or two loaded open requests with
-    each other when no message was sent. A prompt passed separately is appended behind the merged
-    request, so the search covers the trailing requests that are unstamped or carry `run_id`, the
-    new run's id. One is split only when its parts begin with those of the tail requests missing
-    from `messages`, since requests with differing `instructions` stay apart; `False` otherwise. The
-    remainder keeps the merged request's run id.
+    open requests with each other and with a new message sent inside `message_history`. Each part is
+    matched on its own, because pydantic-ai may reorder them. `False` when a loaded part other than a
+    system prompt is nowhere in the trailing requests, so another capability changed or removed it.
     """
     pending = [request for request in tail if not any(message is request for message in messages)]
-    if not pending:
-        return False
-    tail_parts = [part for request in pending for part in request.parts]
-    for index in range(len(messages) - 1, -1, -1):
-        merged = messages[index]
-        if not isinstance(merged, ModelRequest) or merged.run_id not in (None, run_id):
-            return False
-        if merged.parts[: len(tail_parts)] == tail_parts:
-            restored: list[ModelMessage] = [*pending]
-            if rest := merged.parts[len(tail_parts) :]:
-                restored.append(replace(merged, parts=list(rest)))
-            messages[index : index + 1] = restored
-            return True
-    return False
+    unmatched = [list(request.parts) for request in pending]
+    start = len(messages)
+    while start and isinstance(messages[start - 1], ModelRequest):
+        start -= 1
+    result: list[ModelMessage] = []
+    for message in messages[start:]:
+        assert isinstance(message, ModelRequest)
+        owners = [_take(part, unmatched) for part in message.parts]
+        # A request that kept its own stamp was not merged; its parts only had to be ruled out above.
+        result.extend(_split(message, pending, owners) if message.run_id in (None, run_id) else [message])
+    messages[start:] = result
+    return all(isinstance(part, SystemPromptPart) for parts in unmatched for part in parts)
+
+
+def _take(part: ModelRequestPart, unmatched: list[list[ModelRequestPart]]) -> int | None:
+    """The index of the loaded request `part` comes from, crossing the part off there."""
+    for index, parts in enumerate(unmatched):
+        if part in parts:
+            parts.remove(part)
+            return index
+    return None
+
+
+def _split(merged: ModelRequest, loaded: Sequence[ModelRequest], owners: list[int | None]) -> list[ModelMessage]:
+    """Split `merged` into the `loaded` requests its parts belong to and a request with the rest.
+
+    pydantic-ai renders dynamic system prompts anew, so those match no loaded part. One in front of a
+    loaded part belongs to that part's request: the model reads the current text there, and the run
+    does not store it as its own.
+    """
+    owner: int | None = None
+    for index in range(len(owners) - 1, -1, -1):
+        if not isinstance(merged.parts[index], SystemPromptPart):
+            owner = owners[index] if owners[index] is not None else owner
+        elif owners[index] is None:
+            owners[index] = owner
+    parts_of: dict[int | None, list[ModelRequestPart]] = {}
+    for part, owner in zip(merged.parts, owners, strict=True):
+        parts_of.setdefault(owner, []).append(part)
+    rest = parts_of.pop(None, [])
+    if not parts_of:
+        return [merged]
+    restored: list[ModelMessage] = [
+        request if parts_of[index] == request.parts else replace(request, parts=parts_of[index])
+        for index, request in enumerate(loaded)
+        if index in parts_of
+    ]
+    return [*restored, replace(merged, parts=rest)] if rest else restored
 
 
 def has_user_prompt(message: ModelMessage) -> bool:
